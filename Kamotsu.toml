@@ -1,0 +1,14 @@
+[package]
+name = "ml_kem"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["mlkem768"]
+
+[dependencies]
+module_lattice = { path = "../module_lattice" }
+sha3 = { path = "../sha3" }

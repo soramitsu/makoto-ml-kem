@@ -1,0 +1,816 @@
+use sha3::Algorithm;
+
+// FIPS 203 powers of 17 in seven-bit-reversed order.
+const ZETAS: [u16; 128] = [
+    1,
+    1729,
+    2580,
+    3289,
+    2642,
+    630,
+    1897,
+    848,
+    1062,
+    1919,
+    193,
+    797,
+    2786,
+    3260,
+    569,
+    1746,
+    296,
+    2447,
+    1339,
+    1476,
+    3046,
+    56,
+    2240,
+    1333,
+    1426,
+    2094,
+    535,
+    2882,
+    2393,
+    2879,
+    1974,
+    821,
+    289,
+    331,
+    3253,
+    1756,
+    1197,
+    2304,
+    2277,
+    2055,
+    650,
+    1977,
+    2513,
+    632,
+    2865,
+    33,
+    1320,
+    1915,
+    2319,
+    1435,
+    807,
+    452,
+    1438,
+    2868,
+    1534,
+    2402,
+    2647,
+    2617,
+    1481,
+    648,
+    2474,
+    3110,
+    1227,
+    910,
+    17,
+    2761,
+    583,
+    2649,
+    1637,
+    723,
+    2288,
+    1100,
+    1409,
+    2662,
+    3281,
+    233,
+    756,
+    2156,
+    3015,
+    3050,
+    1703,
+    1651,
+    2789,
+    1789,
+    1847,
+    952,
+    1461,
+    2687,
+    939,
+    2308,
+    2437,
+    2388,
+    733,
+    2337,
+    268,
+    641,
+    1584,
+    2298,
+    2037,
+    3220,
+    375,
+    2549,
+    2090,
+    1645,
+    1063,
+    319,
+    2773,
+    757,
+    2099,
+    561,
+    2466,
+    2594,
+    2804,
+    1092,
+    403,
+    1026,
+    1143,
+    2150,
+    2775,
+    886,
+    1722,
+    1212,
+    1874,
+    1029,
+    2110,
+    2935,
+    885,
+    2154,
+];
+// Root of each quadratic NTT component, 17^(2 BitRev7(i) + 1).
+const GAMMAS: [u16; 128] = [
+    17,
+    3312,
+    2761,
+    568,
+    583,
+    2746,
+    2649,
+    680,
+    1637,
+    1692,
+    723,
+    2606,
+    2288,
+    1041,
+    1100,
+    2229,
+    1409,
+    1920,
+    2662,
+    667,
+    3281,
+    48,
+    233,
+    3096,
+    756,
+    2573,
+    2156,
+    1173,
+    3015,
+    314,
+    3050,
+    279,
+    1703,
+    1626,
+    1651,
+    1678,
+    2789,
+    540,
+    1789,
+    1540,
+    1847,
+    1482,
+    952,
+    2377,
+    1461,
+    1868,
+    2687,
+    642,
+    939,
+    2390,
+    2308,
+    1021,
+    2437,
+    892,
+    2388,
+    941,
+    733,
+    2596,
+    2337,
+    992,
+    268,
+    3061,
+    641,
+    2688,
+    1584,
+    1745,
+    2298,
+    1031,
+    2037,
+    1292,
+    3220,
+    109,
+    375,
+    2954,
+    2549,
+    780,
+    2090,
+    1239,
+    1645,
+    1684,
+    1063,
+    2266,
+    319,
+    3010,
+    2773,
+    556,
+    757,
+    2572,
+    2099,
+    1230,
+    561,
+    2768,
+    2466,
+    863,
+    2594,
+    735,
+    2804,
+    525,
+    1092,
+    2237,
+    403,
+    2926,
+    1026,
+    2303,
+    1143,
+    2186,
+    2150,
+    1179,
+    2775,
+    554,
+    886,
+    2443,
+    1722,
+    1607,
+    1212,
+    2117,
+    1874,
+    1455,
+    1029,
+    2300,
+    2110,
+    1219,
+    2935,
+    394,
+    885,
+    2444,
+    2154,
+    1175,
+];
+
+#[derive(Copy)]
+struct PolynomialVector {
+    coefficients: [u16; 768],
+}
+
+fn polynomial(vector: &PolynomialVector, row: usize) -> [u16; 256] {
+    let mut poly = [0u16; 256];
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        poly[i] = vector.coefficients[256 * row + i];
+        i += 1;
+    }
+    poly
+}
+fn store(vector: &mut PolynomialVector, row: usize, poly: &[u16; 256]) {
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        vector.coefficients[256 * row + i] = poly[i];
+        i += 1;
+    }
+}
+fn reduce(n: u32) -> u16 {
+    (n % 3329) as u16
+}
+fn plus(a: u16, b: u16) -> u16 {
+    reduce(a as u32 + b as u32)
+}
+fn minus(a: u16, b: u16) -> u16 {
+    reduce(3329 + a as u32 - b as u32)
+}
+fn times(a: u16, b: u16) -> u16 {
+    reduce(a as u32 * b as u32)
+}
+
+// FIPS 203 Algorithms 9–10. The twiddle factor and memory addresses depend on the public stage.
+fn transform(a: &mut [u16; 256], inverse: bool) {
+    let mut stage: usize = 0;
+    let mut k = if inverse { 127usize } else { 1usize };
+    while stage < 7
+        decreases 7 - stage
+    {
+        let len = if inverse { 2usize << stage as u32 } else { 128usize >> stage as u32 };
+        let mut start: usize = 0;
+        while start < 256
+            decreases 256 - start
+        {
+            let z = ZETAS[k];
+            if inverse {
+                k -= 1;
+            } else {
+                k += 1;
+            }
+            let mut j = start;
+            while j < start + len
+                decreases start + len - j
+            {
+                let x = a[j];
+                let y = a[j + len];
+                if inverse {
+                    a[j] = plus(x, y);
+                    a[j + len] = times(z, minus(y, x));
+                } else {
+                    let tmp = times(z, y);
+                    a[j] = plus(x, tmp);
+                    a[j + len] = minus(x, tmp);
+                }
+                j += 1;
+            }
+            start += 2 * len;
+        }
+        stage += 1;
+    }
+    if inverse {
+        let mut i: usize = 0;
+        while i < 256
+            decreases 256 - i
+        {
+            a[i] = times(a[i], 3303);
+            i += 1;
+        }
+    }
+}
+
+// Add a product in the NTT domain to one matrix or vector product accumulator.
+fn multiply_add(acc: &mut [u16; 256], a: &[u16; 256], b: &[u16; 256]) {
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let j = 2 * i;
+        let y = times(times(a[j + 1], b[j + 1]), GAMMAS[i]);
+        acc[j] = plus(acc[j], plus(times(a[j], b[j]), y));
+        acc[j + 1] = plus(acc[j + 1], plus(times(a[j], b[j + 1]), times(a[j + 1], b[j])));
+        i += 1;
+    }
+}
+
+fn add(a: &mut [u16; 256], b: &[u16; 256]) {
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        a[i] = plus(a[i], b[i]);
+        i += 1;
+    }
+}
+
+// SampleNTT squeezes complete SHAKE128 rate blocks and preserves the byte stream across rejections.
+fn sample_matrix(rho: &[u8; 32], column: u8, row: u8, out: &mut [u16; 256]) -> bool {
+    let mut h = sha3::new(Algorithm::Shake128);
+    sha3::update(&mut h, &rho);
+    let indices = [column, row];
+    sha3::update(&mut h, &indices);
+    let mut xof = match sha3::reader(&h) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut n: usize = 0;
+    let mut blocks: u64 = 0;
+    while n < 256 && blocks < 0xffffffffffffffffu64
+        decreases 0xffffffffffffffffu64 - blocks
+    {
+        let mut block = [0u8; 168];
+        sha3::read(&mut xof, &mut block);
+        let mut i: usize = 0;
+        while i < 168 && n < 256
+            decreases 168 - i
+        {
+            let lo = block[i] as u16 + (((block[i + 1] & 15) as u16) << 8);
+            let hi = (block[i + 1] >> 4) as u16 + ((block[i + 2] as u16) << 4);
+            if lo < 3329 {
+                out[n] = lo;
+                n += 1;
+            }
+            if hi < 3329 && n < 256 {
+                out[n] = hi;
+                n += 1;
+            }
+            i += 3;
+        }
+        blocks += 1;
+    }
+    n == 256
+}
+
+// SamplePolyCBD with eta = 2 consumes four little-endian bits per coefficient.
+fn noise(seed: &[u8; 32], nonce: u8, out: &mut [u16; 256]) {
+    let mut h = sha3::new(Algorithm::Shake256);
+    sha3::update(&mut h, &seed);
+    let suffix = [nonce];
+    sha3::update(&mut h, &suffix);
+    let mut raw = [0u8; 128];
+    let ok = sha3::finalize(&h, &mut raw);
+    assert ok;
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        let bits = raw[i / 2] >> ((i % 2) * 4) as u32;
+        let a = ((bits & 1) + ((bits >> 1) & 1)) as u16;
+        let b = (((bits >> 2) & 1) + ((bits >> 3) & 1)) as u16;
+        out[i] = minus(a, b);
+        i += 1;
+    }
+}
+
+fn matrix_product(
+    rho: &[u8; 32],
+    v: &PolynomialVector,
+    index: usize,
+    transpose: bool,
+    out: &mut [u16; 256],
+) -> bool {
+    let mut j: usize = 0;
+    while j < 3
+        decreases 3 - j
+    {
+        let col = if transpose { index } else { j };
+        let row = if transpose { j } else { index };
+        let mut a = [0u16; 256];
+        let ok = sample_matrix(&rho, col as u8, row as u8, &mut a);
+        if !ok {
+            return false;
+        }
+        let b = polynomial(&v, j);
+        multiply_add(&mut out, &a, &b);
+        j += 1;
+    }
+    true
+}
+
+// K-PKE.KeyGen uses only d. ML-KEM retains z for the decapsulation rejection key.
+fn keygen(seed: &[u8; 64], sk: &mut PolynomialVector, pk: &mut [u8; 1184]) -> bool {
+    let mut input = [0u8; 33];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        input[i] = seed[i];
+        i += 1;
+    }
+    input[32] = 3;
+    let mut split = [0u8; 64];
+    let hashed = sha3::digest(Algorithm::Sha3_512, &input, &mut split);
+    if !hashed {
+        return false;
+    }
+    let mut rho = [0u8; 32];
+    let mut sigma = [0u8; 32];
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        rho[i] = split[i];
+        sigma[i] = split[i + 32];
+        pk[1152 + i] = rho[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let mut s = [0u16; 256];
+        noise(&sigma, i as u8, &mut s);
+        transform(&mut s, false);
+        store(&mut sk, i, &s);
+        i += 1;
+    }
+    i = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let mut t = [0u16; 256];
+        noise(&sigma, (3 + i) as u8, &mut t);
+        transform(&mut t, false);
+        let ok = matrix_product(&rho, &sk, i, false, &mut t);
+        if !ok {
+            return false;
+        }
+        let encoded = polynomial_encoding::encode(&t, 12, &mut pk, 384 * i);
+        if !encoded {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+pub fn public_key(seed: &[u8; 64], out: &mut [u8; 1184]) -> bool {
+    let mut secret = PolynomialVector { coefficients: [0u16; 768] };
+    let ok = keygen(&seed, &mut secret, &mut out);
+    ok
+}
+
+fn compress(a: &mut [u16; 256], width: u8) {
+    let factor = 1u32 << width as u32;
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        a[i] = (((a[i] as u32 * factor + 1664) / 3329) & (factor - 1)) as u16;
+        i += 1;
+    }
+}
+fn decompress(a: &mut [u16; 256], width: u8) {
+    let round = 1u32 << (width as u32 - 1);
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        a[i] = ((3329 * a[i] as u32 + round) >> width as u32) as u16;
+        i += 1;
+    }
+}
+
+fn decode_public(ek: &[u8; 1184], row: usize, out: &mut [u16; 256]) -> bool {
+    let ok = polynomial_encoding::decode(&ek, 384 * row, 12, &mut out);
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        if out[i] >= 3329 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn encrypt(ek: &[u8; 1184], msg: &[u8; 32], coins: &[u8; 32], ct: &mut [u8; 1088]) -> bool {
+    let mut rho = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        rho[i] = ek[1152 + i];
+        i += 1;
+    }
+    let mut r = PolynomialVector { coefficients: [0u16; 768] };
+    let mut v = [0u16; 256];
+    i = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let mut t = [0u16; 256];
+        let ok = decode_public(&ek, i, &mut t);
+        if !ok {
+            return false;
+        }
+        let mut s = [0u16; 256];
+        noise(&coins, i as u8, &mut s);
+        transform(&mut s, false);
+        store(&mut r, i, &s);
+        multiply_add(&mut v, &t, &s);
+        i += 1;
+    }
+    i = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let mut u = [0u16; 256];
+        let ok = matrix_product(&rho, &r, i, true, &mut u);
+        if !ok {
+            return false;
+        }
+        transform(&mut u, true);
+        let mut e = [0u16; 256];
+        noise(&coins, (3 + i) as u8, &mut e);
+        add(&mut u, &e);
+        compress(&mut u, 10);
+        let encoded = polynomial_encoding::encode(&u, 10, &mut ct, 320 * i);
+        if !encoded {
+            return false;
+        }
+        i += 1;
+    }
+    transform(&mut v, true);
+    let mut e2 = [0u16; 256];
+    noise(&coins, 6, &mut e2);
+    add(&mut v, &e2);
+    let mut m = [0u16; 256];
+    let decoded = polynomial_encoding::decode(&msg, 0, 1, &mut m);
+    if !decoded {
+        return false;
+    }
+    decompress(&mut m, 1);
+    add(&mut v, &m);
+    compress(&mut v, 4);
+    let encoded = polynomial_encoding::encode(&v, 4, &mut ct, 960);
+    encoded
+}
+
+fn decrypt(sk: &PolynomialVector, ct: &[u8; 1088], msg: &mut [u8; 32]) -> bool {
+    let mut sum = [0u16; 256];
+    let mut i: usize = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let mut u = [0u16; 256];
+        let decoded = polynomial_encoding::decode(&ct, 320 * i, 10, &mut u);
+        if !decoded {
+            return false;
+        }
+        decompress(&mut u, 10);
+        transform(&mut u, false);
+        let s = polynomial(&sk, i);
+        multiply_add(&mut sum, &s, &u);
+        i += 1;
+    }
+    transform(&mut sum, true);
+    let mut v = [0u16; 256];
+    let ok = polynomial_encoding::decode(&ct, 960, 4, &mut v);
+    if !ok {
+        return false;
+    }
+    decompress(&mut v, 4);
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        v[i] = minus(v[i], sum[i]);
+        i += 1;
+    }
+    compress(&mut v, 1);
+    let encoded = polynomial_encoding::encode(&v, 1, &mut msg, 0);
+    encoded
+}
+
+fn derive(ek: &[u8; 1184], msg: &[u8; 32], shared: &mut [u8; 32], coins: &mut [u8; 32]) -> bool {
+    let mut hashed = [0u8; 32];
+    let pk_hash = sha3::digest(Algorithm::Sha3_256, &ek, &mut hashed);
+    if !pk_hash {
+        return false;
+    }
+    let mut h = sha3::new(Algorithm::Sha3_512);
+    sha3::update(&mut h, &msg);
+    sha3::update(&mut h, &hashed);
+    let mut split = [0u8; 64];
+    let ok = sha3::finalize(&h, &mut split);
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        shared[i] = split[i];
+        coins[i] = split[i + 32];
+        i += 1;
+    }
+    true
+}
+
+pub fn encapsulate(
+    ek: &[u8; 1184],
+    message: &[u8; 32],
+    ct: &mut [u8; 1088],
+    out: &mut [u8; 32],
+) -> bool {
+    let mut shared = [0u8; 32];
+    let mut coins = [0u8; 32];
+    let derived = derive(&ek, &message, &mut shared, &mut coins);
+    if !derived {
+        return false;
+    }
+    let encrypted = encrypt(&ek, &message, &coins, &mut ct);
+    if !encrypted {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = shared[i];
+        i += 1;
+    }
+    true
+}
+
+pub fn decapsulate(seed: &[u8; 64], ct: &[u8; 1088], out: &mut [u8; 32]) -> bool {
+    let mut sk = PolynomialVector { coefficients: [0u16; 768] };
+    let mut pk = [0u8; 1184];
+    let generated = keygen(&seed, &mut sk, &mut pk);
+    if !generated {
+        return false;
+    }
+    let mut msg = [0u8; 32];
+    let decrypted = decrypt(&sk, &ct, &mut msg);
+    if !decrypted {
+        return false;
+    }
+    let mut shared = [0u8; 32];
+    let mut coins = [0u8; 32];
+    let derived = derive(&pk, &msg, &mut shared, &mut coins);
+    if !derived {
+        return false;
+    }
+    let mut reference = [0u8; 1088];
+    let encrypted = encrypt(&pk, &msg, &coins, &mut reference);
+    if !encrypted {
+        return false;
+    }
+    let mut z = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        z[i] = seed[32 + i];
+        i += 1;
+    }
+    let mut h = sha3::new(Algorithm::Shake256);
+    sha3::update(&mut h, &z);
+    sha3::update(&mut h, &ct);
+    let mut reject = [0u8; 32];
+    let ok = sha3::finalize(&h, &mut reject);
+    if !ok {
+        return false;
+    }
+    let mut difference: u16 = 0;
+    i = 0;
+    while i < 1088
+        decreases 1088 - i
+    {
+        difference |= (ct[i] ^ reference[i]) as u16;
+        i += 1;
+    }
+    // When all ciphertext bytes match, (difference - 1) wraps and its high byte is ff.
+    let mask = ((difference -% 1u16) >> 8) as u8;
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = (shared[i] & mask) | (reject[i] & (!mask));
+        i += 1;
+    }
+    true
+}
+
+#[test]
+fn ntt_product_wraps_at_x_to_256() {
+    let mut a = [0u16; 256];
+    a[255] = 1;
+    a[0] = 3328;
+    let mut b = [0u16; 256];
+    b[1] = 1;
+    let original = a;
+    transform(&mut a, false);
+    transform(&mut b, false);
+    let mut product = [0u16; 256];
+    multiply_add(&mut product, &a, &b);
+    transform(&mut product, true);
+    let mut expected = [0u16; 256];
+    expected[0] = 3328;
+    expected[1] = 3328;
+    assert product == expected;
+    transform(&mut a, true);
+    assert a == original;
+}
+
+#[test]
+fn compression_boundaries_round_trip() {
+    let mut bits = [0u16; 256];
+    bits[0] = 832;
+    bits[1] = 833;
+    bits[2] = 2496;
+    bits[3] = 2497;
+    bits[4] = 3328;
+    compress(&mut bits, 1);
+    assert bits[0] == 0 && bits[1] == 1 && bits[2] == 1 && bits[3] == 0 && bits[4] == 0;
+    decompress(&mut bits, 1);
+    assert bits[1] == 1665 && bits[2] == 1665;
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        bits[i] = (i % 16) as u16;
+        i += 1;
+    }
+    let before = bits;
+    decompress(&mut bits, 4);
+    compress(&mut bits, 4);
+    assert bits == before;
+}

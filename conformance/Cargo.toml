@@ -1,0 +1,11 @@
+[package]
+name = "kem-reference"
+edition = "2024"
+version = "0.1.0"
+publish = false
+[workspace]
+[[bin]]
+name = "reference"
+path = "reference.rs"
+[dependencies]
+ml-kem = { version = "=0.3.3", default-features = false, features = ["hazmat", "zeroize"] }

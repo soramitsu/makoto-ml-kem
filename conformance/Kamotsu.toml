@@ -1,0 +1,10 @@
+[package]
+name = "kem_vectors"
+version = "0.1.0"
+edition = "2027"
+[toolchain]
+makoto = "0.1.0"
+[dependencies]
+ml_kem = { path = ".." }
+[capabilities]
+io = true

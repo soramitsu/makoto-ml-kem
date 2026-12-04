@@ -1,0 +1,14 @@
+/// Derive the 1184-byte FIPS 203 encapsulation key from d || z (64 secret seed bytes).
+pub fn public_key(seed: &[u8; 64], out: &mut [u8; 1184]) -> bool;
+
+/// Deterministic ML-KEM-768 encapsulation. Generate fresh uniform message bytes for every use.
+/// Returns false for a noncanonical public key.
+pub fn encapsulate(
+    ek: &[u8; 1184],
+    message: &[u8; 32],
+    ct: &mut [u8; 1088],
+    out: &mut [u8; 32],
+) -> bool;
+
+/// Recover the shared key from a ciphertext, including FIPS 203 implicit rejection.
+pub fn decapsulate(seed: &[u8; 64], ct: &[u8; 1088], out: &mut [u8; 32]) -> bool;

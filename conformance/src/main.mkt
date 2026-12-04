@@ -1,0 +1,89 @@
+fn fill(out: &mut [u8])
+    uses io
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        decreases out.len() - i
+    {
+        out[i] = match read_byte() {
+            Some(b) => b,
+            None => {
+                assert false;
+                0
+            }
+        };
+        i += 1;
+    }
+}
+fn check(op: u8) -> bool
+    uses io
+{
+    if op == 1 {
+        let mut seed = [0u8; 64];
+        fill(&mut seed);
+        let mut expect = [0u8; 1184];
+        fill(&mut expect);
+        let mut pk = [0u8; 1184];
+        let ok = mlkem768::public_key(&seed, &mut pk);
+        return ok && pk == expect;
+    }
+    if op == 2 {
+        let mut pk = [0u8; 1184];
+        fill(&mut pk);
+        let mut m = [0u8; 32];
+        fill(&mut m);
+        let success = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let mut ct = [0u8; 1088];
+        let mut shared = [0u8; 32];
+        let ok = mlkem768::encapsulate(&pk, &m, &mut ct, &mut shared);
+        if success == 0 {
+            return !ok;
+        }
+        let mut expected_ct = [0u8; 1088];
+        fill(&mut expected_ct);
+        let mut expected_k = [0u8; 32];
+        fill(&mut expected_k);
+        return ok && ct == expected_ct && shared == expected_k;
+    }
+    if op == 3 {
+        let mut seed = [0u8; 64];
+        fill(&mut seed);
+        let mut ct = [0u8; 1088];
+        fill(&mut ct);
+        let mut expected_k = [0u8; 32];
+        fill(&mut expected_k);
+        let mut shared = [0u8; 32];
+        let ok = mlkem768::decapsulate(&seed, &ct, &mut shared);
+        return ok && shared == expected_k;
+    }
+    false
+}
+fn main() -> u8
+    uses io
+{
+    let mut count: usize = 0;
+    let mut op = read_byte();
+    while op != None && count < 4096
+        decreases 4096 - count
+    {
+        let byte = match op {
+            Some(v) => v,
+            None => {
+                return 2;
+            }
+        };
+        if !check(byte) {
+            print_uint(count as u64);
+            println();
+            return 1;
+        }
+        count += 1;
+        op = read_byte();
+    }
+    if op == None { 0 } else { 2 }
+}
