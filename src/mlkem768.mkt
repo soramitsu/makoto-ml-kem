@@ -268,7 +268,9 @@ struct PolynomialVector {
     coefficients: [u16; 768],
 }
 
-fn polynomial(vector: &PolynomialVector, row: usize) -> [u16; 256] {
+fn polynomial(vector: &PolynomialVector, row: usize) -> [u16; 256]
+    requires row < 3
+{
     let mut poly = [0u16; 256];
     let mut i: usize = 0;
     while i < 256
@@ -279,7 +281,9 @@ fn polynomial(vector: &PolynomialVector, row: usize) -> [u16; 256] {
     }
     poly
 }
-fn store(vector: &mut PolynomialVector, row: usize, poly: &[u16; 256]) {
+fn store(vector: &mut PolynomialVector, row: usize, poly: &[u16; 256])
+    requires row < 3
+{
     let mut i: usize = 0;
     while i < 256
         decreases 256 - i
@@ -295,30 +299,32 @@ fn plus(a: u16, b: u16) -> u16 {
     reduce(a as u32 + b as u32)
 }
 fn minus(a: u16, b: u16) -> u16 {
-    reduce(3329 + a as u32 - b as u32)
+    // Twenty moduli cover every u16 subtrahend.
+    reduce(20 * 3329 + a as u32 - b as u32)
 }
 fn times(a: u16, b: u16) -> u16 {
     reduce(a as u32 * b as u32)
 }
 
 // FIPS 203 Algorithms 9–10. The twiddle factor and memory addresses depend on the public stage.
+#[contract_model("sha256:bfd1d8a3e41212cea2085cc6eec06ca62fb487cfea2f074e139f2064c56b07b0")]
 fn transform(a: &mut [u16; 256], inverse: bool) {
     let mut stage: usize = 0;
-    let mut k = if inverse { 127usize } else { 1usize };
     while stage < 7
         decreases 7 - stage
     {
-        let len = if inverse { 2usize << stage as u32 } else { 128usize >> stage as u32 };
+        let shift = if inverse { stage as u32 } else { 6 - stage as u32 };
+        let len = 2usize << shift;
         let mut start: usize = 0;
-        while start < 256
+        // A group spans two half-blocks. The forward twiddle indices
+        // begin at 128 / len, and the inverse ones descend from 255 / len.
+        while len >= 2 && len <= 128 && start <= 256 - 2 * len
             decreases 256 - start
         {
-            let z = ZETAS[k];
-            if inverse {
-                k -= 1;
-            } else {
-                k += 1;
-            }
+            let group = (start / 2) as u8;
+            let slot = if inverse { 255u8 - group } else { 128u8 + group };
+            let k = (slot >> shift) >> 1;
+            let z = ZETAS[k as usize];
             let mut j = start;
             while j < start + len
                 decreases start + len - j
@@ -351,6 +357,7 @@ fn transform(a: &mut [u16; 256], inverse: bool) {
 }
 
 // Add a product in the NTT domain to one matrix or vector product accumulator.
+#[contract_model("sha256:8ffc450f332f9934ec11ba9d4a14522889a13a8da3e90557803dd0f04dc2a57b")]
 fn multiply_add(acc: &mut [u16; 256], a: &[u16; 256], b: &[u16; 256]) {
     let mut i: usize = 0;
     while i < 128
@@ -394,7 +401,7 @@ fn sample_matrix(rho: &[u8; 32], column: u8, row: u8, out: &mut [u16; 256]) -> b
         let mut block = [0u8; 168];
         sha3::read(&mut xof, &mut block);
         let mut i: usize = 0;
-        while i < 168 && n < 256
+        while i <= 165 && n < 256
             decreases 168 - i
         {
             let lo = block[i] as u16 + (((block[i + 1] & 15) as u16) << 8);
@@ -441,7 +448,9 @@ fn matrix_product(
     index: usize,
     transpose: bool,
     out: &mut [u16; 256],
-) -> bool {
+) -> bool
+    requires index < 3
+{
     let mut j: usize = 0;
     while j < 3
         decreases 3 - j
@@ -518,12 +527,19 @@ fn keygen(seed: &[u8; 64], sk: &mut PolynomialVector, pk: &mut [u8; 1184]) -> bo
 }
 pub fn public_key(seed: &[u8; 64], out: &mut [u8; 1184]) -> bool {
     let mut secret = PolynomialVector { coefficients: [0u16; 768] };
-    let ok = keygen(&seed, &mut secret, &mut out);
+    let mut key = [0u8; 1184];
+    let ok = keygen(&seed, &mut secret, &mut key);
+    if ok {
+        out = key;
+    }
     ok
 }
 
-fn compress(a: &mut [u16; 256], width: u8) {
-    let factor = 1u32 << width as u32;
+#[contract_model("sha256:8263a2c2513e60faadfdf779e225cfd0ed2156713dc6f241088a5c0136e6fecc")]
+fn compress(a: &mut [u16; 256], width: u8)
+    requires width == 1 || width == 4 || width == 10
+{
+    let factor = if width == 10 { 1024u32 } else if width == 4 { 16u32 } else { 2u32 };
     let mut i: usize = 0;
     while i < 256
         decreases 256 - i
@@ -532,18 +548,24 @@ fn compress(a: &mut [u16; 256], width: u8) {
         i += 1;
     }
 }
-fn decompress(a: &mut [u16; 256], width: u8) {
-    let round = 1u32 << (width as u32 - 1);
+#[contract_model("sha256:d0e3b78748bfb14c28a8be5862a791b92e11eb11e3d9189d361f51144d93a079")]
+fn decompress(a: &mut [u16; 256], width: u8)
+    requires width == 1 || width == 4 || width == 10
+{
+    let round = if width == 10 { 512u32 } else if width == 4 { 8u32 } else { 1u32 };
+    let mask = 2 * round - 1;
     let mut i: usize = 0;
     while i < 256
         decreases 256 - i
     {
-        a[i] = ((3329 * a[i] as u32 + round) >> width as u32) as u16;
+        a[i] = ((3329 * (a[i] as u32 & mask) + round) >> width as u32) as u16;
         i += 1;
     }
 }
 
-fn decode_public(ek: &[u8; 1184], row: usize, out: &mut [u16; 256]) -> bool {
+fn decode_public(ek: &[u8; 1184], row: usize, out: &mut [u16; 256]) -> bool
+    requires row < 3
+{
     let ok = polynomial_encoding::decode(&ek, 384 * row, 12, &mut out);
     if !ok {
         return false;
@@ -696,17 +718,13 @@ pub fn encapsulate(
     if !derived {
         return false;
     }
-    let encrypted = encrypt(&ek, &message, &coins, &mut ct);
+    let mut ciphertext = [0u8; 1088];
+    let encrypted = encrypt(&ek, &message, &coins, &mut ciphertext);
     if !encrypted {
         return false;
     }
-    let mut i: usize = 0;
-    while i < 32
-        decreases 32 - i
-    {
-        out[i] = shared[i];
-        i += 1;
-    }
+    ct = ciphertext;
+    out = shared;
     true
 }
 
